@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lobby - Stage 1</title>
+<style>html,body{margin:0;background:#000;color:#ccc;font-family:sans-serif}
+#msg{position:fixed;top:8px;left:8px;font-size:14px}
+#enter{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);padding:16px 28px;font-size:20px;background:#a22;color:#fff;border:0;border-radius:8px}</style>
+</head><body>
+<div id="msg">Stage 1: VR setup, hands, locomotion, live mirror</div>
+<button id="enter">ENTER VR</button>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+const settings = { speed: 2.2, snapTurn: true, snapDeg: 30 };
+const renderer = new THREE.WebGLRenderer({ antialias: false });
+renderer.setPixelRatio(1);
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+renderer.xr.setReferenceSpaceType('local-floor');
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x050505);
+scene.fog = new THREE.Fog(0x050505, 4, 18);
+const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.05, 40);
+const rig = new THREE.Group();
+rig.position.set(0, 0, 3);
+rig.add(camera);
+scene.add(rig);
+camera.position.y = 1.6; // desktop fallback height; XR overrides
+
+// Lights
+scene.add(new THREE.HemisphereLight(0x556677, 0x110808, 0.7));
+const lamp = new THREE.PointLight(0xff8866, 1.0, 14);
+lamp.position.set(0, 3, 0);
+scene.add(lamp);
+
+// Lobby room (10 x 10 x 3.5), wall at z = -5 holds the mirror
+const mat = c => new THREE.MeshLambertMaterial({ color: c });
+const floor = new THREE.Mesh(new THREE.PlaneGeometry(10, 10), mat(0x222226));
+floor.rotation.x = -Math.PI / 2; scene.add(floor);
+const ceil = new THREE.Mesh(new THREE.PlaneGeometry(10, 10), mat(0x151515));
+ceil.rotation.x = Math.PI / 2; ceil.position.y = 3.5; scene.add(ceil);
+[[0, -5, 0], [0, 5, Math.PI], [-5, 0, Math.PI / 2], [5, 0, -Math.PI / 2]].forEach(([x, z, r]) => {
+  const w = new THREE.Mesh(new THREE.PlaneGeometry(10, 3.5), mat(0x2a2a30));
+  w.position.set(x, 1.75, z); w.rotation.y = r; scene.add(w);
+});
+// Flickering lamp
+setInterval(() => { lamp.intensity = Math.random() < 0.15 ? 0.2 : 1.0; }, 120);
+
+// Live mirror: render a reflected camera into a texture every frame
+const MIRROR_W = 4, MIRROR_H = 2.4, WALL_Z = -4.95;
+const mirrorRT = new THREE.WebGLRenderTarget(512, 307);
+mirrorRT.texture.wrapS = THREE.RepeatWrapping;
+mirrorRT.texture.repeat.x = -1; // un-flip horizontally
+mirrorRT.texture.offset.x = 1;
+const mirror = new THREE.Mesh(
+  new THREE.PlaneGeometry(MIRROR_W, MIRROR_H),
+  new THREE.MeshBasicMaterial({ map: mirrorRT.texture }));
+mirror.position.set(0, 1.5, WALL_Z); scene.add(mirror);
+const frame = new THREE.Mesh(new THREE.PlaneGeometry(MIRROR_W + 0.2, MIRROR_H + 0.2), mat(0x000000));
+frame.position.set(0, 1.5, WALL_Z - 0.01); scene.add(frame);
+const mirrorCam = new THREE.PerspectiveCamera(60, MIRROR_W / MIRROR_H, 0.05, 40);
+mirrorCam.layers.enable(1);
+
+// Avatar (layer 1 = visible only in the mirror, so it never blocks your own view)
+const avatar = new THREE.Group();
+const skin = mat(0x8a2020);
+const head = new THREE.Mesh(new THREE.SphereGeometry(0.13, 12, 10), skin);
+const face = new THREE.Mesh(new THREE.SphereGeometry(0.09, 10, 8), mat(0xd9cbb8));
+face.position.set(0, -0.01, -0.07); head.add(face);
+const torso = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.12, 0.55, 10), mat(0x555560));
+avatar.add(head, torso);
+avatar.traverse(o => o.layers.set(1));
+scene.add(avatar);
+
+// Hands: attached to controllers, so they always follow tracking
+const hands = [];
+for (let i = 0; i < 2; i++) {
+  const grip = renderer.xr.getControllerGrip(i);
+  const hand = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.05, 0.13), skin);
+  hand.position.z = -0.04;
+  grip.add(hand);
+  rig.add(grip);
+  hands.push(grip);
+}
+// Controller state by handedness
+const pads = {};
+function bind(i) {
+  const c = renderer.xr.getController(i);
+  c.addEventListener('connected', e => { pads[e.data.handedness] = e.data.gamepad; });
+  c.addEventListener('disconnected', e => { delete pads[e.data.handedness]; });
+  rig.add(c);
+}
+bind(0); bind(1);
+
+// Locomotion
+let turnReady = true;
+const tmp = new THREE.Vector3(), q = new THREE.Quaternion();
+function locomotion(dt) {
+  const L = pads.left, R = pads.right;
+  if (L) {
+    const x = L.axes[2] || 0, y = L.axes[3] || 0;
+    if (Math.hypot(x, y) > 0.15) {
+      camera.getWorldQuaternion(q);
+      tmp.set(x, 0, y).applyQuaternion(q); tmp.y = 0; tmp.normalize();
+      const s = Math.min(1, Math.hypot(x, y)) * settings.speed * dt;
+      rig.position.addScaledVector(tmp, s);
+      clampPos(rig.position);
+    }
+  }
+  if (R) {
+    const x = R.axes[2] || 0;
+    if (settings.snapTurn) {
+      if (Math.abs(x) > 0.7 && turnReady) { rig.rotation.y -= Math.sign(x) * THREE.MathUtils.degToRad(settings.snapDeg); turnReady = false; }
+      if (Math.abs(x) < 0.3) turnReady = true;
+    } else if (Math.abs(x) > 0.15) rig.rotation.y -= x * 1.8 * dt;
+  }
+}
+
+// Mirror + avatar update
+const hp = new THREE.Vector3(), hq = new THREE.Quaternion();
+function updateAvatarAndMirror() {
+  camera.getWorldPosition(hp); camera.getWorldQuaternion(hq);
+  head.position.copy(hp); head.quaternion.copy(hq);
+  torso.position.set(hp.x, hp.y - 0.4, hp.z);
+  torso.rotation.y = new THREE.Euler().setFromQuaternion(hq, 'YXZ').y;
+  // Reflect viewer position across the wall plane, look back at the viewer
+  mirrorCam.position.set(hp.x, hp.y, 2 * WALL_Z - hp.z);
+  mirrorCam.lookAt(hp.x, hp.y - 0.3, hp.z);
+  const dist = Math.abs(hp.z - WALL_Z) * 2;
+  mirrorCam.fov = THREE.MathUtils.clamp(2 * Math.atan(MIRROR_H / 2 / Math.max(dist / 2, 0.5)) * 180 / Math.PI, 30, 100);
+  mirrorCam.updateProjectionMatrix();
+  const xr = renderer.xr.enabled;
+  renderer.xr.enabled = false;
+  const prev = renderer.getRenderTarget();
+  renderer.setRenderTarget(mirrorRT);
+  mirror.visible = false;
+  renderer.render(scene, mirrorCam);
+  mirror.visible = true;
+  renderer.setRenderTarget(prev);
+  renderer.xr.enabled = xr;
+}
+
+let last = performance.now();
+renderer.setAnimationLoop(() => {
+  const now = performance.now(), dt = Math.min(0.05, (now - last) / 1000); last = now;
+  locomotion(dt);
+  updateAvatarAndMirror();
+  renderer.render(scene, camera);
+});
+
+// Enter VR (must be triggered by a user tap)
+const btn = document.getElementById('enter');
+if (navigator.xr) {
+  navigator.xr.isSessionSupported('immersive-vr').then(ok => {
+    if (!ok) { btn.textContent = 'VR not supported'; btn.disabled = true; return; }
+    btn.onclick = async () => {
+      const s = await navigator.xr.requestSession('immersive-vr', { optionalFeatures: ['local-floor'] });
+      await renderer.xr.setSession(s);
+      btn.style.display = 'none';
+      s.addEventListener('end', () => { btn.style.display = ''; });
+    };
+  });
+} else { btn.textContent = 'WebXR unavailable (needs HTTPS)'; btn.disabled = true; }
+addEventListener('resize', () => { camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight); });
+</script>
+<script src="game.js"></script></body></html>
