@@ -115,7 +115,7 @@ function renderMirror() {
 }
 
 /* ===================== PLAYER MODEL (rigged GLB, embedded) ===================== */
-var MODEL_SCALE = 1.2;    // size of the gorilla (arms auto-stretch to reach your controllers)
+var MODEL_SCALE = 0.8;    // size of the gorilla (was 1.2) (arms auto-stretch to reach your controllers)
 var JAW_MAX = 0.6;        // radians the mouth opens (hold trigger, or Space on desktop)
 var UP = new THREE.Vector3(0, 1, 0);
 var avatar = new THREE.Group(); scene.add(avatar);        // sits at your eyes, yaws with your head
@@ -244,6 +244,43 @@ function resolve(p, r) {
   return hit;
 }
 
+/* ===================== HIT SOUNDS + HAPTICS ===================== */
+var HIT_VOLUME = 0.9;
+var actx = null, noiseBuf = null;
+function initAudio() {
+  try {
+    if (!actx) {
+      actx = new (window.AudioContext || window.webkitAudioContext)();
+      noiseBuf = actx.createBuffer(1, Math.floor(actx.sampleRate * 0.08), actx.sampleRate);
+      var d = noiseBuf.getChannelData(0); for (var i = 0; i < d.length; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / d.length);
+    }
+    if (actx.state === 'suspended') actx.resume();
+  } catch (e) {}
+}
+addEventListener('pointerdown', initAudio); addEventListener('keydown', initAudio);
+function hitSound(speed, ground) {
+  if (!actx) return;
+  var v = Math.min(1, 0.2 + speed / 4) * HIT_VOLUME, t = actx.currentTime;
+  var o = actx.createOscillator(), g = actx.createGain(), f = ground ? 85 : 130; // low thump
+  o.frequency.setValueAtTime(f * 1.8, t); o.frequency.exponentialRampToValueAtTime(f * 0.45, t + 0.13);
+  g.gain.setValueAtTime(v, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.17);
+  o.connect(g); g.connect(actx.destination); o.start(t); o.stop(t + 0.18);
+  var n = actx.createBufferSource(), nf = actx.createBiquadFilter(), ng = actx.createGain(); // slap/click
+  n.buffer = noiseBuf; nf.type = 'bandpass'; nf.frequency.value = ground ? 600 : 1400; ng.gain.value = v * 0.7;
+  n.connect(nf); nf.connect(ng); ng.connect(actx.destination); n.start(t);
+}
+function hitHaptic(h, speed) {
+  try {
+    var gp = h.src && h.src.gamepad, s = Math.min(1, 0.25 + speed / 5);
+    if (gp && gp.hapticActuators && gp.hapticActuators[0]) gp.hapticActuators[0].pulse(s, 40);
+    else if (gp && gp.vibrationActuator) gp.vibrationActuator.playEffect('dual-rumble', { duration: 40, strongMagnitude: s, weakMagnitude: s });
+  } catch (e) {}
+}
+function onHandHit(h, speed, ground) {
+  var now = performance.now(); if (now - (h.lastHit || 0) < 90) return; h.lastHit = now;
+  hitSound(speed, ground); hitHaptic(h, speed);
+}
+
 /* ===================== MOVEMENT (Gorilla Tag style) ===================== */
 var vel = new THREE.Vector3(), hist = [], wasTouching = false;
 var _hw = new THREE.Vector3(), _d = new THREE.Vector3(), _before = new THREE.Vector3(), _head = new THREE.Vector3();
@@ -258,7 +295,9 @@ function updateMovement(dt) {
     _d.copy(local).sub(h.prev); h.prev.copy(local);
     _hw.copy(local).add(rig.position);               // hand world position
     var probe = _hw.clone();
-    if (resolve(probe, HAND_R)) { move.sub(_d); touching++; } // hand is on a surface: push the body the opposite way
+    var hit = resolve(probe, HAND_R);
+    if (hit) { move.sub(_d); touching++; if (!h.hit) onHandHit(h, _d.length() / dt, hitN.y > 0.5); } // new contact = hit sound
+    h.hit = hit; // (hand on a surface: body is pushed the opposite way)
   });
   if (touching) rig.position.addScaledVector(move, 1 / touching);
 
@@ -390,6 +429,7 @@ if (navigator.xr) {
     if (!ok) { btn.textContent = 'VR not supported'; btn.disabled = true; return; }
     btn.textContent = 'Enter VR';
     btn.onclick = function () {
+      initAudio();
       navigator.xr.requestSession('immersive-vr', { optionalFeatures: ['local-floor', 'bounded-floor'] }).then(function (session) {
         renderer.xr.setSession(session);
         document.getElementById('ui').style.display = 'none';
